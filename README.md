@@ -78,10 +78,12 @@ Legacy session-based daily summaries migrate without resetting the genuine
 13-view baseline or request ledger, and are corrected after complete per-PV
 fetches replace them.
 
-Synchronization runs daily at **00:00 Beijing time**, fetching yesterday and
-rechecking the day before yesterday for late-arriving records; a manual refresh
-can also include today's provisional visits. The workflow limits itself to 90 of the
-provider's 100 free API calls per month, with at most three requests per run.
+Synchronization runs daily at **00:00 Beijing time**. It collects closed days,
+prioritizing expiring gaps and yesterday, before rechecking previously exported
+days for late arrivals. A manual refresh can include today's provisional visits.
+The workflow budgets for later dates within a monthly ceiling of 90 of the
+provider's 100 free API calls. The usual run cap is three requests. A manual
+catch-up allows up to 12.
 With up to 100 daily views, routine fetching and rechecking usually use about
 60–62 calls per month, before repairs and manual refreshes. The provider keeps
 visit details for 15 days; older missing records may no longer be recoverable.

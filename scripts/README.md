@@ -40,14 +40,16 @@ daily results replace the previous day's distribution, including corrections
 whose overall total remains unchanged. Partial pagination never replaces a day.
 
 The free provider allowance is 100 requests/month. The workflow uses a
-conservative 90-request ceiling and a three-request run cap, charging each
-attempt before sending it. It never purchases additional quota. If a runner is
+conservative 90-request ceiling, charging each attempt before sending it.
+Runs allow up to three requests, or up to 12 with the manual `catch_up` input,
+and budget for later dates in the month. If a runner is
 force-killed before its updated cache is saved, a few reservations may be lost;
 the reserve and provider limit remain relevant. See the detailed guide before
 changing request limits or using the same API credentials elsewhere.
 
-Each scheduled run prioritizes yesterday, rechecks the day before yesterday
-for late-arriving records, then repairs eligible gaps and legacy days. With
+Each scheduled run prioritizes a gap on its last recoverable date, yesterday,
+then other closed-day gaps in chronological order. Remaining calls check
+previously exported dates for late arrivals or legacy session-based data. With
 at most 100 views per day, these two daily fetches usually use 60–62 requests
 per month before repairs or manual runs. More views require more 100-row pages.
 The free plan retains raw visit details for 15 days, so exhausted quota or a

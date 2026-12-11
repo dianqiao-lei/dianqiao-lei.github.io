@@ -8,6 +8,7 @@ or saved. Completed daily aggregates replace, rather than add to, prior days.
 """
 
 import argparse
+import calendar
 import copy
 import hashlib
 import ipaddress
@@ -29,6 +30,7 @@ from pathlib import Path
 from zoneinfo import ZoneInfo
 
 API_URL = "https://v6-open.51.la/open/visitor/detail/page/list"
+TREND_URL = "https://v6-open.51.la/open/trend/day"
 PAGE_SIZE = 100
 MAX_BYTES = 2 * 1024 * 1024
 MAX_STATE_BYTES = 32 * 1024 * 1024
@@ -145,7 +147,7 @@ def sorted_places(places):
     return sorted(places, key=lambda p: (-p["n"], *place_key(p)))
 
 
-def validate_stats(value, now):
+def validate_stats(value, now, unknown_start=False):
     if not isinstance(value, dict) or not isinstance(value.get("places"), list) or len(value["places"]) > 20000:
         raise SyncError("invalid_response")
     places, keys, mapped = [], set(), 0
@@ -170,7 +172,7 @@ def validate_stats(value, now):
     total = count(mapped + unmapped)
     updated = parse_stamp(value.get("updatedAt"), now)
     started = value.get("startedAt")
-    if started is not None or total:
+    if started is not None or (total and not unknown_start):
         if parse_stamp(started, now) > updated:
             raise SyncError("invalid_response")
     return {"places": sorted_places(places), "mappedPageviews": mapped,
@@ -199,7 +201,8 @@ def validate_state(value, now, mask_id):
         expected_keys = LEGACY_DAY_KEYS if value["version"] == 1 else DAY_KEYS
         if not start <= day_date <= today or not isinstance(daily, dict) or set(daily) != expected_keys:
             raise SyncError("invalid_response")
-        summary = validate_stats(daily, now)
+        method = "session-ip" if value["version"] == 1 else daily["method"]
+        summary = validate_stats(daily, now, unknown_start=method == "daily-trend")
         fetched = parse_stamp(summary["updatedAt"], now)
         if fetched < cutoff or fetched.astimezone(SHANGHAI).date() < day_date or type(daily["complete"]) is not bool:
             raise SyncError("invalid_response")
@@ -209,11 +212,15 @@ def validate_state(value, now, mask_id):
             first = parse_stamp(summary["startedAt"], now)
             if first < cutoff or first.astimezone(SHANGHAI).date() != day_date:
                 raise SyncError("invalid_response")
-        method = "session-ip" if value["version"] == 1 else daily["method"]
         records = count(daily["sessionCount"] if value["version"] == 1 else daily["recordCount"])
         total = summary["mappedPageviews"] + summary["unmappedPageviews"]
-        if (method not in ("session-ip", "pageview-ip") or (records == 0 and total > 0) or
-                (method == "pageview-ip" and records != total)):
+        if method == "daily-trend":
+            # This report has a whole-day PV count, no records or timestamps.
+            if (records or summary["mappedPageviews"] or summary["startedAt"] is not None or
+                    not daily["complete"] or day_date == start):
+                raise SyncError("invalid_response")
+        elif (method not in ("session-ip", "pageview-ip") or (records == 0 and total > 0) or
+              (method == "pageview-ip" and records != total)):
             raise SyncError("invalid_response")
         summary.update(method=method, recordCount=records, complete=daily["complete"])
         days[day] = summary
@@ -266,7 +273,8 @@ def merge_states(local, remote):
             if daily["method"] != previous["method"]:
                 # Once corrected, an old session-based export cannot move the
                 # geography back, even if an old runner gave it a later stamp.
-                corrected = daily if daily["method"] == "pageview-ip" else previous
+                priority = {"daily-trend": 0, "session-ip": 1, "pageview-ip": 2}
+                corrected = daily if priority[daily["method"]] > priority[previous["method"]] else previous
                 legacy = previous if corrected is daily else daily
                 if (corrected["mappedPageviews"] + corrected["unmappedPageviews"] <
                         legacy["mappedPageviews"] + legacy["unmappedPageviews"]):
@@ -376,14 +384,18 @@ def fetch_state(url):
     return read_response(request, MAX_STATE_BYTES, state_request=True)
 
 
-def signed_payload(access_key, secret_key, mask_id, day, page, now=None, nonce=None):
+def signed_fields(access_key, secret_key, mask_id, now=None, nonce=None):
     now = now or datetime.now(UTC)
     nonce = nonce or "".join(secrets.choice("0123456789abcdefghijklmnopqrstuvwxyz") for _ in range(4))
     milliseconds = str(int(now.timestamp() * 1000))
     source = f"accessKey={access_key}&nonce={nonce}&secretKey={secret_key}&timestamp={milliseconds}"
     signature = hashlib.sha256(source.encode("utf-8")).hexdigest().upper()
-    return {"maskId": mask_id, "day": day, "page": page, "size": PAGE_SIZE,
-            "accessKey": access_key, "nonce": nonce, "timestamp": milliseconds, "sign": signature}
+    return {"maskId": mask_id, "accessKey": access_key, "nonce": nonce, "timestamp": milliseconds, "sign": signature}
+
+
+def signed_payload(access_key, secret_key, mask_id, day, page, now=None, nonce=None):
+    return {**signed_fields(access_key, secret_key, mask_id, now, nonce),
+            "day": day, "page": page, "size": PAGE_SIZE}
 
 
 class APIClient:
@@ -392,7 +404,14 @@ class APIClient:
 
     def query(self, day, page):
         payload = signed_payload(self.access_key, self.secret_key, self.mask_id, day, page)
-        request = urllib.request.Request(API_URL, data=json.dumps(payload).encode("utf-8"), method="POST",
+        return self._post(API_URL, payload)
+
+    def query_trend(self, start_day, end_day):
+        payload = signed_fields(self.access_key, self.secret_key, self.mask_id)
+        return self._post(TREND_URL, {**payload, "startDay": start_day, "endDay": end_day})
+
+    def _post(self, url, payload):
+        request = urllib.request.Request(url, data=json.dumps(payload).encode("utf-8"), method="POST",
                                          headers={"Content-Type": "application/json", "Accept": "application/json"})
         return read_response(request)
 
@@ -506,33 +525,97 @@ def days_to_query(state, now, include_today, lookback_days):
     today = now.astimezone(SHANGHAI).date()
     start = max(parse_day(state["startDate"]), today - timedelta(days=lookback_days))
     yesterday = today - timedelta(days=1)
-    recovery = []
-    day = start
+    expiring, latest, gaps, rechecks = [], [], [], []
+    for offset in range((today - start).days):
+        day = start + timedelta(days=offset)
+        key = day.isoformat()
+        saved = state["days"].get(key)
+        if not saved or not saved["complete"] or (saved["method"] == "daily-trend" and saved["unmappedPageviews"]):
+            if day == today - timedelta(days=14):
+                expiring.append(key)  # Last opportunity to obtain the full day.
+            elif day == yesterday:
+                latest.append(key)
+            else:
+                gaps.append(key)
+        elif (saved["method"] == "session-ip" or (day < yesterday and
+                parse_stamp(saved["updatedAt"], now).astimezone(SHANGHAI).date() < day + timedelta(days=2))):
+            rechecks.append(key)
+    provisional = [today.isoformat()] if include_today else []
+    return expiring + latest + gaps + provisional + rechecks
+
+
+def historical_batches(state, today, failed_days):
+    """Group missing whole days by month and include a known nonzero control."""
+    by_month = {}
+    day = parse_day(state["startDate"]) + timedelta(days=1)  # Never use full-day PV across cutover.
     while day < today:
-        saved = state["days"].get(day.isoformat())
-        # A day gets one additional look after it has been closed for a full
-        # calendar day. This catches delayed provider ingestion without polling
-        # the whole 15-day window on every run. Legacy exports also need repair.
-        if (not saved or saved["method"] != "pageview-ip" or not saved["complete"] or
-                (day < yesterday and parse_stamp(saved["updatedAt"], now).astimezone(SHANGHAI).date() <
-                 day + timedelta(days=2))):
-            recovery.append(day.isoformat())
+        key = day.isoformat()
+        if key not in state["days"] and (day < today - timedelta(days=14) or key in failed_days):
+            by_month.setdefault(key[:7], []).append(key)
         day += timedelta(days=1)
-    # New closed data first, then the delayed recheck, then older gaps/migration.
-    # At one API page per day the steady state uses about 60–62 calls/month.
-    result = []
-    previous = state["days"].get(yesterday.isoformat())
-    if yesterday >= start and (not previous or previous["method"] != "pageview-ip" or
-                               not previous["complete"] or
-                               parse_stamp(previous["updatedAt"], now).astimezone(SHANGHAI).date() < today):
-        result.append(yesterday.isoformat())
-    delayed = (today - timedelta(days=2)).isoformat()
-    if delayed in recovery:
-        result.append(delayed)
-    result += [day for day in recovery if day not in result]
-    if include_today and today >= start:
-        result.append(today.isoformat())
-    return result
+    controls = {}
+    for key, saved in state["days"].items():
+        if (key != state["startDate"] and saved["method"] == "pageview-ip" and
+                saved["complete"] and saved["recordCount"] > 0):
+            controls.setdefault(key[:7], []).append(key)
+    for month, targets in by_month.items():
+        first, last = parse_day(targets[0]), parse_day(targets[-1])
+        def distance(key):
+            control = parse_day(key)
+            return max((first - control).days, (control - last).days, 0), key
+        control = min(controls.get(month, []), key=distance, default=None)
+        yield targets, control
+
+
+def collect_trend(state, client, budget, targets, control, now):
+    # A provider that returns default zeros or a partial date range must not
+    # turn expired detail into invented empty days. Require a positive anchor.
+    if control is None:
+        raise SyncError("invalid_response")
+    start, end = min(targets[0], control), max(targets[-1], control)
+    budget.charge()
+    response = client.query_trend(start, end)
+    if not isinstance(response, dict) or response.get("success") is not True or response.get("code") != "0000":
+        raise SyncError("api_rejected")
+    rows = response.get("data")
+    if not isinstance(rows, list) or len(rows) > (parse_day(end) - parse_day(start)).days + 1:
+        raise SyncError("invalid_response")
+    totals = {}
+    for row in rows:
+        if not isinstance(row, dict):
+            raise SyncError("invalid_response")
+        key = parse_day(row.get("time")).isoformat()
+        if not start <= key <= end or key in totals:
+            raise SyncError("invalid_response")
+        totals[key] = count(row.get("pv"))
+        known = state["days"].get(key)
+        if (known and known["complete"] and known["method"] == "pageview-ip" and
+                known["recordCount"] != totals[key]):
+            raise SyncError("invalid_response")
+    if control not in totals:
+        raise SyncError("invalid_response")
+    return {key: {"method": "daily-trend", "complete": True, "recordCount": 0,
+                  "places": [], "mappedPageviews": 0, "unmappedPageviews": totals[key],
+                  "startedAt": None, "updatedAt": stamp(now)}
+            for key in targets if key in totals}
+
+
+def query_tasks(state, now, include_today, lookback_days, reconcile_history, failed_days):
+    rechecks = []
+    for day in days_to_query(state, now, include_today, lookback_days):
+        saved = state["days"].get(day)
+        totals_only = saved and saved["method"] == "daily-trend" and saved["unmappedPageviews"] > 0
+        if reconcile_history and saved and saved["complete"] and not totals_only:
+            rechecks.append(day)
+        else:
+            yield "detail", day
+    if reconcile_history:
+        # The caller has finished the recent gaps. Include date-specific
+        # detail failures, before optional rechecks can spend the run limit.
+        for batch in historical_batches(state, now.astimezone(SHANGHAI).date(), failed_days):
+            yield "trend", batch
+    for day in rechecks:
+        yield "detail", day
 
 
 def build_snapshot(state, now, monthly_limit):
@@ -546,11 +629,14 @@ def build_snapshot(state, now, monthly_limit):
             key = place_key(place)
             cities[key] = {**place, "n": count(cities.get(key, {}).get("n", 0) + place["n"])}
     today = now.astimezone(SHANGHAI).date()
-    day, complete_through, missing, provisional = parse_day(state["startDate"]), None, [], []
+    day, complete_through, missing, provisional, unlocated = parse_day(state["startDate"]), None, [], [], []
     contiguous = True
     while day <= today:
         saved = state["days"].get(day.isoformat())
-        if saved and saved["complete"]:
+        if saved and saved["method"] == "daily-trend" and saved["unmappedPageviews"]:
+            contiguous = False
+            unlocated.append(day.isoformat())
+        elif saved and saved["complete"]:
             if contiguous:
                 complete_through = day.isoformat()
         else:
@@ -567,7 +653,7 @@ def build_snapshot(state, now, monthly_limit):
               "updatedAt": max(a["updatedAt"] for a in aggregates),
               "coverage": {"source": "51la", "timeZone": "Asia/Shanghai", "cutoverAt": state["cutoverAt"],
                            "completeThrough": complete_through, "missingDays": missing,
-                           "provisionalDays": provisional, "lastAttemptAt": state["lastAttemptAt"],
+                           "provisionalDays": provisional, "unlocatedDays": unlocated, "lastAttemptAt": state["lastAttemptAt"],
                            "lastOutcome": state["lastOutcome"], "quotaMonth": month,
                            "monthlyRequestsUsed": state["requests"].get(month, 0),
                            "monthlyRequestLimit": monthly_limit}}
@@ -575,28 +661,62 @@ def build_snapshot(state, now, monthly_limit):
     return result
 
 
-def sync(state, client, lookup, now, persist, monthly_limit=90, run_limit=3, include_today=False, lookback_days=14):
+def sync(state, client, lookup, now, persist, monthly_limit=90, run_limit=3, include_today=False, lookback_days=14,
+         reserve_daily=0, reconcile_history=False):
+    if reserve_daily:
+        today = now.astimezone(SHANGHAI).date()
+        days_left = calendar.monthrange(today.year, today.month)[1] - today.day
+        remaining = monthly_limit - state["requests"].get(today.strftime("%Y-%m"), 0)
+        # Reserve calls for each later scheduled run, including after a manual
+        # rerun today. If the ledger is already tight, preserve one per date
+        # and allow one now when possible.
+        spendable = max(0, remaining - reserve_daily * days_left)
+        last_attempt = state["lastAttemptAt"]
+        if (not spendable and remaining > days_left and
+                (not last_attempt or parse_stamp(last_attempt, now).astimezone(SHANGHAI).date() < today)):
+            spendable = 1
+        run_limit = min(run_limit, spendable)
     budget = Budget(state, now, monthly_limit, run_limit, persist)
-    refreshed, issues = [], []
+    refreshed, failures = [], {}
     cutoff = parse_stamp(state["cutoverAt"], now)
-    for day in days_to_query(state, now, include_today, lookback_days):
+    failed_days = set()
+    for kind, task in query_tasks(state, now, include_today, lookback_days, reconcile_history, failed_days):
+        key = task if kind == "detail" else task[0][0][:7]
         try:
-            daily = collect_day(day, client, lookup, cutoff, now, budget)
-            old = state["days"].get(day)
-            if old and (daily["mappedPageviews"] + daily["unmappedPageviews"] <
-                        old["mappedPageviews"] + old["unmappedPageviews"]):
-                raise SyncError("regression")
-            state["days"][day] = daily
+            if kind == "trend":
+                targets, control = task
+                summaries = collect_trend(state, client, budget, targets, control, now)
+                state["days"].update(summaries)
+                refreshed.extend(summaries)
+                for day, summary in summaries.items():
+                    if not summary["unmappedPageviews"]:
+                        failures.pop(day, None)
+                if len(summaries) < len(targets):
+                    raise SyncError("invalid_response")  # Missing dates remain unknown.
+            else:
+                daily = collect_day(task, client, lookup, cutoff, now, budget)
+                old = state["days"].get(task)
+                if old and (daily["mappedPageviews"] + daily["unmappedPageviews"] <
+                            old["mappedPageviews"] + old["unmappedPageviews"]):
+                    raise SyncError("regression")
+                state["days"][task] = daily
+                refreshed.append(task)
             state["lastOutcome"] = "ok"
             persist(state)
-            refreshed.append(day)
         except SyncError as error:
             state["lastOutcome"] = error.reason
-            issues.append(error.reason)
+            failures[key] = error.reason
             persist(state)
-            # Network/authentication/rate issues should not trigger a request
-            # storm. Keep the remaining daily summaries untouched.
+            if reconcile_history and error.reason in ("invalid_response", "regression"):
+                if kind == "detail":
+                    failed_days.add(task)
+                continue
+            # Stop after a transport, authentication or budget failure.
             break
+    issues = list(failures.values())
+    if issues and state["lastOutcome"] != issues[-1]:
+        state["lastOutcome"] = issues[-1]
+        persist(state)
     snapshot = build_snapshot(state, now, monthly_limit)
     return snapshot, refreshed, issues
 
@@ -616,7 +736,10 @@ def parse_args(argv=None):
     parser.add_argument("--initial-monthly-used", type=int, default=0)
     parser.add_argument("--monthly-limit", type=int, default=90, help="Leave 10 of the provider's 100 calls for setup/other use")
     parser.add_argument("--max-requests-per-run", type=int, default=3)
-    parser.add_argument("--include-today", action="store_true", help="Also query today's provisional data after closed days")
+    parser.add_argument("--reserve-per-remaining-day", type=int, choices=(0, 1, 2), default=0,
+                        help="Keep this many requests for each later Shanghai date this month")
+    parser.add_argument("--include-today", action="store_true", help="Query today's provisional data after closed-day gaps")
+    parser.add_argument("--reconcile-history", action="store_true", help="Verify missing closed dates against daily trend totals during manual catch-up")
     parser.add_argument("--lookback-days", type=int, default=14, help="Recover missing days within the 15-day detail window")
     args = parser.parse_args(argv)
     if (not re.fullmatch(r"[A-Za-z0-9]{8,64}", args.mask_id) or not 1 <= args.monthly_limit <= 100 or
@@ -705,7 +828,8 @@ def main(argv=None):
             snapshot, refreshed, issues = sync(
                 state, APIClient(access_key, secret_key, args.mask_id), reader.get, now,
                 lambda value: atomic_json(args.state, value), args.monthly_limit,
-                args.max_requests_per_run, args.include_today, args.lookback_days)
+                args.max_requests_per_run, args.include_today, args.lookback_days, args.reserve_per_remaining_day,
+                args.reconcile_history)
         atomic_json(args.output, snapshot)
         # Deliberately excludes values from API records, request bodies or errors.
         print(f"51.LA snapshot: refreshed {len(refreshed)} day(s); outcome={state['lastOutcome']}; "

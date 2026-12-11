@@ -49,8 +49,10 @@ It is safe to publish with the site: it contains no per-visitor identifiers.
 The state file is necessary to avoid both double counting and resetting the
 monthly request budget. Do not replace it with a fresh state on each deployment.
 
-State version 2 records each day's `method` (`pageview-ip`, or retained legacy
-`session-ip`) and `recordCount`. Reading a version-1 state preserves its existing
+Each saved day records its source in `method`. A `pageview-ip` day uses
+individual page views, a `daily-trend` day uses a verified daily PV total,
+and `session-ip` identifies a retained legacy summary.
+Reading a version-1 state preserves its existing
 city counts, the genuine **13-view baseline**, and request ledger while marking
 its daily data as legacy. Each legacy day is corrected only after a successful
 full per-PV fetch; migration itself invents no visits and resets no allowance.
@@ -122,19 +124,18 @@ variables `LA_ACCESS_KEY` and `LA_SECRET_KEY`:
 ```sh
 python3 scripts/update-51la-snapshot.py \
   --mmdb .visitor-analytics/dbip-city-lite.mmdb \
-  --monthly-limit 90 --max-requests-per-run 3
+  --monthly-limit 90 --max-requests-per-run 3 --reserve-per-remaining-day 2
 ```
 
 The workflow runs daily at **00:00 Beijing time** (16:00 UTC; GitHub may delay
-the run). It queries yesterday first, then rechecks the day before yesterday
-for late-arriving records, then repairs older missing/provisional or legacy
-days within the latest 15 calendar dates. A day already exported on or after
-its second following day does not need another routine late-arrival recheck.
-`--include-today` optionally queries today after closed days; today's summary
-remains explicitly provisional. The provider's free plan retains detail logs
-for 15 days, so older missing days remain identified as gaps instead of being
-fabricated or repeatedly queried. `--lookback-days` can reduce the window but
-cannot exceed 14 days before today.
+the run). Missing or provisional closed days take priority. The date about to
+expire goes first, followed by yesterday and the other gaps from oldest to
+newest. A manual run with `include_today=true` then fetches today's provisional
+summary. Remaining calls recheck previously collected days for late arrivals or
+correct legacy session-based summaries. A per-pageview export on or after a
+date's second following day completes its routine recheck.
+The provider's free plan retains detail logs for 15 days. `--lookback-days`
+can reduce the detail window but cannot exceed 14 days before today.
 
 Daily summaries are committed only after every page succeeds. A corrected
 export replaces its day's previous distribution even when the total is
@@ -151,10 +152,14 @@ attempt is charged and atomically saved **before** the HTTP request, including
 timeouts and malformed responses; there are no automatic retries. The first
 page may reveal that the remaining pages exceed the current run/month budget.
 In that case the whole daily update is discarded, its old aggregate is retained,
-and the request charge remains. A day requiring more than three pages cannot
-complete under the default run cap; a manual run may explicitly increase
-`--max-requests-per-run` within the remaining monthly allowance. No paid quota
-is purchased automatically.
+and the request charge remains. Scheduled runs and ordinary manual runs use a
+three-call cap. To recover a backlog, select `catch_up=true` alongside
+`refresh_analytics=true` in the manual workflow. This passes
+`--reconcile-history` and raises the run cap to 12, including trend queries.
+Both modes aim to leave two calls for each remaining Shanghai date in the
+month. If prior charges leave less, the workflow allows one call on the
+current date when it can still leave one per future date. A same-day rerun
+shares that allowance. Pagination can consume several calls for one date.
 
 With at most 100 page views per day, fetching yesterday plus the late-arrival
 recheck usually needs about **60–62 requests per month**, before manual
@@ -169,6 +174,29 @@ a runner killed between an HTTP request and cache upload can lose a charge.
 The 10-call reserve mitigates this; the provider's 100-call hard limit remains
 the final protection. Shared credentials used by other tools also consume the
 provider allowance and must be included in this operational budget.
+
+## Manual historical reconciliation
+
+Manual catch-up queries `POST /open/trend/day` once per affected month.
+It includes a complete day with a known positive per-view count as a control.
+Months without that control stay unresolved. Every returned control or other
+fully detailed day in the range must agree with the saved total. Each accepted
+row has an explicit Shanghai date in `time` and an integer `pv` count.
+An explicit zero can establish a zero-view day. Missing dates stay unknown.
+The partial cutover day is excluded. [Daily trend API](https://v6.51.la/doc/index.html#/趋势分析/2)
+
+For a missing day outside detail retention, a verified positive PV total is
+saved with `method: daily-trend`. The snapshot sums those views into
+`unmappedPageviews` and lists their dates in `coverage.unlocatedDays`.
+The daily total supplies neither cities nor individual event timestamps.
+51.LA also offers a geographic report for inspecting city figures.
+[51.LA geographic report guide](https://v6.51.la/help-doc/qafguh)
+
+Within the detail window, a date-specific validation failure can fall back to
+a verified daily total. Positive totals remain eligible for full detail, and
+verified zeros use the normal late-arrival recheck. A successful per-view
+fetch replaces that day's aggregate, so the same views are counted once.
+Transport failures, authentication failures, and budget limits stop the run.
 
 ## Exit codes and freshness
 

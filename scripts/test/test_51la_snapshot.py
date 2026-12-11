@@ -64,6 +64,20 @@ class Client:
         return copy.deepcopy(response)
 
 
+class TrendClient(Client):
+    def __init__(self, rows, details=None):
+        super().__init__(details or {})
+        self.rows = rows
+        self.trend_calls = []
+
+    def query_trend(self, start_day, end_day):
+        start, end = str(start_day), str(end_day)
+        self.trend_calls.append((start, end))
+        return {"success": True, "code": "0000", "data": [
+            {"time": day, "pv": pv} for day, pv in self.rows if start <= day <= end
+        ]}
+
+
 class SnapshotTests(unittest.TestCase):
     def state(self, used=0):
         return sync.initial_state(BASELINE, MASK, CUTOFF, NOW, used)
@@ -434,6 +448,48 @@ class SnapshotTests(unittest.TestCase):
         next_budget.charge()
         self.assertEqual(state["requests"]["2026-11"], 1)
 
+    def test_catch_up_repairs_closed_gaps_before_rechecking_saved_dates(self):
+        now = datetime(2026, 12, 12, 2, tzinfo=timezone.utc)
+        state = self.state()
+        today = now.astimezone(sync.SHANGHAI).date()
+        gaps = {"2026-11-28", "2026-12-06", "2026-12-09", "2026-12-11"}
+        responses = {}
+        for age in range(15):
+            day = today - timedelta(days=age)
+            key = day.isoformat()
+            responses[(key, 1)] = page([])
+            if key in gaps or age == 0:
+                continue
+            # Cached day after an initial export, still eligible for recheck.
+            state["days"][key] = {"places": [], "mappedPageviews": 0, "unmappedPageviews": 0,
+                                  "recordCount": 0, "startedAt": None, "method": "pageview-ip",
+                                  "complete": True, "updatedAt": f"{day + timedelta(days=1)}T01:00:00.000Z"}
+        state["requests"]["2026-12"] = 25
+        client = Client(responses)
+        snapshot, refreshed, issues = sync.sync(state, client, lookup, now, lambda _: None,
+                                                run_limit=12, include_today=True, reserve_daily=2)
+        self.assertEqual(refreshed[:5], ["2026-11-28", "2026-12-11", "2026-12-06", "2026-12-09", "2026-12-12"])
+        self.assertEqual(len(client.calls), 12)
+        self.assertEqual(issues, ["run_limit"])
+        self.assertEqual(snapshot["coverage"]["monthlyRequestsUsed"], 37)
+        self.assertIn("2026-11-27", snapshot["coverage"]["missingDays"])
+        self.assertFalse(gaps.intersection(snapshot["coverage"]["missingDays"]))
+        self.assertEqual(snapshot["coverage"]["provisionalDays"], ["2026-12-12"])
+
+    def test_monthly_pacing_protects_later_dates_and_manual_reruns(self):
+        # UTC Dec 11 is already Dec 12 in Shanghai, with 19 later dates.
+        now = datetime(2026, 12, 11, 17, tzinfo=timezone.utc)
+        today = now.astimezone(sync.SHANGHAI).date()
+        responses = {((today - timedelta(days=i)).isoformat(), 1): page([]) for i in range(1, 15)}
+        for used, expected_calls in [(50, 2), (52, 1), (70, 1), (71, 0), (90, 0)]:
+            with self.subTest(used=used):
+                state, client = self.state(), Client(responses)
+                state["requests"]["2026-12"] = used
+                for attempt in range(2):
+                    sync.sync(state, client, lookup, now, lambda _: None, run_limit=12, reserve_daily=2)
+                    self.assertEqual(len(client.calls), expected_calls)
+                    self.assertEqual(state["requests"]["2026-12"], used + expected_calls)
+
     def test_restore_only_uses_no_secret_mmdb_or_api(self):
         with tempfile.TemporaryDirectory() as directory:
             state_path, output = Path(directory) / "state.json", Path(directory) / "snapshot.json"
@@ -598,6 +654,158 @@ class SnapshotTests(unittest.TestCase):
             self.assertEqual(code, 1)
             self.assertFalse(output.exists())
             self.assertNotIn("223.5.5.5", stderr.getvalue())
+
+
+class HistoricalTrendTests(unittest.TestCase):
+    now = datetime(2026, 12, 12, 2, tzinfo=timezone.utc)
+
+    def test_trend_request_uses_documented_endpoint_and_signed_date_range(self):
+        client = sync.APIClient("fixture-access", "fixture-secret", MASK)
+        with patch.object(sync, "read_response") as read:
+            client.query_trend("2026-11-03", "2026-11-06")
+        request, = read.call_args.args
+        self.assertEqual(request.get_method(), "POST")
+        self.assertEqual(request.full_url, "https://v6-open.51.la/open/trend/day")
+        payload = json.loads(request.data)
+        self.assertEqual(set(payload), {"startDay", "endDay", "maskId", "accessKey", "nonce", "timestamp", "sign"})
+        self.assertEqual((payload["startDay"], payload["endDay"]), ("2026-11-03", "2026-11-06"))
+        self.assertEqual((payload["accessKey"], payload["maskId"]), ("fixture-access", MASK))
+        self.assertRegex(payload["nonce"], r"^[0-9a-z]{4}$")
+        self.assertRegex(payload["timestamp"], r"^[0-9]{13}$")
+        signed = f"accessKey=fixture-access&nonce={payload['nonce']}&secretKey=fixture-secret&timestamp={payload['timestamp']}"
+        self.assertEqual(payload["sign"], hashlib.sha256(signed.encode("utf-8")).hexdigest().upper())
+        self.assertNotIn(b"fixture-secret", request.data)
+
+    def state(self, missing):
+        state = sync.initial_state(BASELINE, MASK, CUTOFF, self.now)
+        day = sync.parse_day(state["startDate"])
+        while day < self.now.astimezone(sync.SHANGHAI).date():
+            key = day.isoformat()
+            if key not in missing:
+                # The positive control includes both mapped and unmapped views.
+                control = key in ("2026-10-18", "2026-11-03")
+                places = [{"lat": 34.1, "lon": -118.2, "cc": "US", "city": "Los Angeles", "n": 2}] if control else []
+                state["days"][key] = {
+                    "method": "pageview-ip", "complete": True, "places": places,
+                    "mappedPageviews": 2 if control else 0, "unmappedPageviews": 1 if control else 0,
+                    "recordCount": 3 if control else 0, "startedAt": f"{key}T05:00:00.000Z" if control else None,
+                    "updatedAt": sync.stamp(self.now),
+                }
+            day += timedelta(days=1)
+        return sync.validate_state(state, self.now, MASK)
+
+    def test_explicit_historical_views_stay_unlocated_and_missing_rows_remain_gaps(self):
+        missing = {"2026-10-15", "2026-11-04", "2026-11-05", "2026-11-06"}
+        state = self.state(missing)
+        previous = copy.deepcopy(state["days"])
+        before = sync.build_snapshot(state, self.now, 90)
+        client = TrendClient([("2026-10-15", 20), ("2026-10-18", 3),
+                              ("2026-11-03", 3), ("2026-11-04", 7), ("2026-11-05", 0)])
+        snapshot, _, _ = sync.sync(state, client, lookup, self.now, lambda _: None, reconcile_history=True)
+        self.assertTrue(client.trend_calls)
+        for key, count in [("2026-11-04", 7), ("2026-11-05", 0)]:
+            self.assertEqual(state["days"][key], {
+                "method": "daily-trend", "complete": True, "recordCount": 0, "places": [],
+                "mappedPageviews": 0, "unmappedPageviews": count, "startedAt": None,
+                "updatedAt": sync.stamp(self.now),
+            })
+        self.assertEqual({day: state["days"][day] for day in previous}, previous)
+        self.assertNotIn("2026-10-15", state["days"])  # Full-day PV includes time before cutover.
+        self.assertNotIn("2026-11-06", state["days"])
+        self.assertIn("2026-11-06", snapshot["coverage"]["missingDays"])
+        self.assertEqual(snapshot["coverage"]["unlocatedDays"], ["2026-11-04"])
+        self.assertEqual(snapshot["places"], before["places"])
+        self.assertEqual(snapshot["unmappedPageviews"], before["unmappedPageviews"] + 7)
+        self.assertEqual(sync.validate_state(state, self.now, MASK), state)
+        # Within detail retention, geolocate a trend-only positive again. An
+        # explicit zero checked after the late-arrival window needs no retry.
+        state["days"]["2026-12-06"] = copy.deepcopy(state["days"]["2026-11-04"])
+        state["days"]["2026-12-07"] = copy.deepcopy(state["days"]["2026-11-05"])
+        self.assertEqual(sync.days_to_query(state, self.now, False, 14), ["2026-12-06"])
+
+    def test_invalid_month_keeps_existing_days_and_allows_another_month(self):
+        for bad_rows in [
+            [("2026-10-19", 8)],  # Known positive control omitted.
+            [("2026-10-18", 2), ("2026-10-19", 8)],  # Control must match all three views.
+            [("2026-10-18", 3), ("2026-10-19", 8), ("2026-10-19", 8)],
+        ]:
+            with self.subTest(bad_rows=bad_rows):
+                state = self.state({"2026-10-19", "2026-11-04"})
+                original = copy.deepcopy(state["days"])
+                client = TrendClient(bad_rows + [("2026-11-03", 3), ("2026-11-04", 2)])
+                sync.sync(state, client, lookup, self.now, lambda _: None, reconcile_history=True)
+                self.assertNotIn("2026-10-19", state["days"])
+                self.assertEqual(state["days"]["2026-11-04"]["unmappedPageviews"], 2)
+                self.assertEqual({day: state["days"][day] for day in original}, original)
+
+    def test_invalid_trend_values_charge_once_and_never_log_or_save_rows(self):
+        for day, pv in [("2026-11-04", True), ("2026-11-04", -1), ("2026-11-04", "2"),
+                        ("private-fixture-date", 2)]:
+            with self.subTest(day=day, pv=pv):
+                state = self.state({"2026-11-04"})
+                original = copy.deepcopy(state["days"])
+                writes = []
+                response = {"success": True, "code": "0000", "data": [
+                    {"time": "2026-11-03", "pv": 3}, {"time": day, "pv": pv, "private": "raw-fixture-marker"}
+                ]}
+                client = TrendClient([])
+                output = io.StringIO()
+                with patch.object(client, "query_trend", return_value=response) as query, \
+                        redirect_stdout(output), redirect_stderr(output):
+                    _, _, issues = sync.sync(state, client, lookup, self.now, lambda s: writes.append(copy.deepcopy(s)),
+                                             reconcile_history=True)
+                query.assert_called_once()
+                self.assertEqual(issues, ["invalid_response"])
+                self.assertEqual(state["days"], original)
+                self.assertTrue(writes)
+                for saved in writes:
+                    self.assertEqual(saved["days"], original)
+                    self.assertEqual(saved["requests"]["2026-12"], 1)
+                for marker in ("raw-fixture-marker", "private-fixture-date"):
+                    self.assertNotIn(marker, output.getvalue())
+                    self.assertNotIn(marker, json.dumps(writes))
+
+    def test_restoring_historical_totals_preserves_detailed_city_evidence(self):
+        detailed = self.state(set())
+        key = "2026-11-03"
+        detailed["days"][key]["updatedAt"] = "2026-11-05T02:00:00.000Z"
+        historical = copy.deepcopy(detailed)
+        historical["days"][key].update(method="daily-trend", places=[], recordCount=0, startedAt=None,
+                                       mappedPageviews=0, unmappedPageviews=3, updatedAt=sync.stamp(self.now))
+        for local, remote in [(detailed, historical), (historical, detailed)]:
+            merged = sync.merge_states(sync.validate_state(local, self.now, MASK),
+                                       sync.validate_state(remote, self.now, MASK))
+            self.assertEqual(merged["days"][key], detailed["days"][key])
+        for forbidden in [dict(recordCount=3), dict(complete=False), dict(startedAt="2026-11-03T05:00:00.000Z"),
+                          dict(places=detailed["days"][key]["places"], mappedPageviews=2, unmappedPageviews=1)]:
+            with self.subTest(forbidden=forbidden):
+                state = copy.deepcopy(historical)
+                state["days"][key].update(forbidden)
+                with self.assertRaises(sync.SyncError):
+                    sync.validate_state(state, self.now, MASK)
+
+    def test_invalid_detail_response_does_not_starve_other_manual_repairs(self):
+        state = self.state({"2026-12-06", "2026-12-09"})
+        client = TrendClient([], {("2026-12-06", 1): sync.SyncError("invalid_response"),
+                                  ("2026-12-09", 1): page([visit(1, day="2026-12-09")])})
+        snapshot, _, issues = sync.sync(state, client, lookup, self.now, lambda _: None, reconcile_history=True)
+        self.assertIn("invalid_response", issues)
+        self.assertIn("2026-12-06", snapshot["coverage"]["missingDays"])
+        self.assertEqual(state["days"]["2026-12-09"]["mappedPageviews"], 1)
+        self.assertEqual(snapshot["coverage"]["monthlyRequestsUsed"], len(client.calls) + len(client.trend_calls))
+
+    def test_default_skips_historical_queries_and_opt_in_shares_the_detail_budget(self):
+        for historical, cap in [(False, 3), (True, 1), (True, 2)]:
+            with self.subTest(historical=historical, cap=cap):
+                state = self.state({"2026-11-04", "2026-12-11"})
+                client = TrendClient([("2026-11-03", 3), ("2026-11-04", 6)], {("2026-12-11", 1): page([])})
+                options = {"reconcile_history": True} if historical else {}
+                snapshot, _, _ = sync.sync(state, client, lookup, self.now, lambda _: None, run_limit=cap, **options)
+                self.assertEqual(client.calls, [("2026-12-11", 1)])
+                expected_trends = int(historical and cap > 1)
+                self.assertEqual(len(client.trend_calls), expected_trends)
+                self.assertEqual(snapshot["coverage"]["monthlyRequestsUsed"], 1 + expected_trends)
+                self.assertEqual("2026-11-04" in state["days"], bool(expected_trends))
 
 
 if __name__ == "__main__":
